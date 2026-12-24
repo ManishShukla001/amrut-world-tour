@@ -65,6 +65,9 @@ function bird(name, size = 48) {
   return `<svg width="${size}" height="${size}" viewBox="0 0 52 52" aria-hidden="true" stroke-linejoin="round"><path d="M24 40v8M29 40v8" stroke="#7a5b3a" stroke-width="2"/>${tail}${crest}<ellipse cx="25" cy="31" rx="13" ry="10.5" fill="${b.c}" stroke="#0002"/><path d="M27 41Q38 38 38 27L33 27Q33 37 22 40Z" fill="${b.b}"/><path d="M13 29Q23 22 32 30 25 39 14 35Z" fill="${b.w}"/><circle cx="34" cy="17" r="7.5" fill="${b.c}" stroke="#0002"/><path d="M40 14.5 ${40 + b.beak * .8} 18 40 20.5Z" fill="${b.k}"/><circle cx="36" cy="16" r="2.4" fill="#fff"/><circle cx="36.5" cy="16" r="1.3" fill="#111"/></svg>`;
 }
 
+/* latitude and longitude to map units */
+const toMap = (G, lat, lon) => { const w = 256 * 2 ** G.zoom, m = (a, o) => [(o + 180) / 360 * w, (1 - Math.asinh(Math.tan(a * Math.PI / 180)) / Math.PI) / 2 * w], p = m(lat, lon), q = m(G.lat, G.lon); return [p[0] - q[0], p[1] - q[1]]; };
+
 // The park, drawn from traced satellite outlines. o: {view, sat, focus, names, over, dim}
 function parkMap(M, o = {}) {
   const v = o.view || M.view, L = M.land, poly = (p, a) => `<polygon points="${pts(p)}" ${a}/>`;
@@ -112,10 +115,10 @@ const fresh = () => ({ team: null, start: 0, k: 0, phase: 'checkin', codes: [], 
 let S = fresh(), sat = false, me = null, sky = 0;
 const store = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch {} };
 
-// Live board: sends where the team is up to, never its location. Each message is the full picture, so a lost or repeated one does no harm.
+// Live board: sends which stop the team is on. Each message is the full picture, so a lost or repeated one does no harm.
 const board = D.board && parent === self; // a try-out inside the organiser page must not write to the real board
 let sending = false;
-const sync = () => { const e = $('#sync'); if (e) e.textContent = !board || !S.start ? '' : S.unsent ? 'No signal right now. Your progress is safe and the host will be updated later.' : 'The host can see your progress.'; };
+const sync = () => { const e = $('#sync'); if (e) e.textContent = !board || !S.start ? '' : S.unsent ? 'No signal right now. Your progress is safe and the host will be updated later.' : S.phase === 'done' ? 'The host can see that you finished. Your location is no longer shared.' : geo === 'on' ? 'Your host can see your progress, and your location while this page is on the screen.' : 'Your host can see your progress.' + (geo === 'no' ? ' Location is off, so they cannot see where you are. To turn it on, allow location for this page in your browser.' : ''); };
 const save = () => {
   if (board && S.team !== null && S.start) {
     const now = JSON.stringify([S.phase, S.travel?.name, Object.keys(S.stamps).length, S.used, S.wrong]);
@@ -123,20 +126,37 @@ const save = () => {
   }
   store(); push();
 };
+async function post(o) { // 'yes', 'blind' (sent, but the phone could not read the reply) or 'no'
+  const body = JSON.stringify(o), stop = new AbortController(), timer = setTimeout(() => stop.abort(), 25000);
+  try { return (await (await fetch(D.board, { method: 'POST', body, signal: stop.signal })).json()).ok === true ? 'yes' : 'no'; }
+  catch { try { if (stop.signal.aborted) return 'no'; await fetch(D.board, { method: 'POST', body, mode: 'no-cors', signal: stop.signal }); return 'blind'; } catch { return 'no'; } }
+  finally { clearTimeout(timer); }
+}
+// Location: only on the real board, only between the start and the treasure, only while this page is on the screen, and only the latest position.
+let spot = null, geo = '', watch = null, spotSent = 0;
+const EVERY = 60000, sharing = () => board && S.start && S.phase !== 'done' && !document.hidden && !!navigator.geolocation;
+const fix = p => { if (!sharing()) return; const c = p.coords, was = geo; spot = { t: Date.now(), at: [+c.latitude.toFixed(5), +c.longitude.toFixed(5), Math.round(c.accuracy)] }; geo = 'on'; if (was !== geo) sync(); pushSpot(); };
+const noFix = e => { if (e.code === 1) { geo = 'no'; spot = null; unfollow(); sync(); } };
+const follow = () => { if (sharing() && watch === null) watch = navigator.geolocation.watchPosition(fix, noFix, { enableHighAccuracy: true, maximumAge: 10000, timeout: 60000 }); };
+const unfollow = () => { if (watch !== null) navigator.geolocation.clearWatch(watch); watch = null; };
+const spotNow = () => spot && geo === 'on' && Date.now() - spot.t < 9e4 ? [...spot.at, Math.round((Date.now() - spot.t) / 1000)] : undefined; // last number: how many seconds old
+async function pushSpot() {
+  if (!sharing() || geo !== 'on' || S.unsent || sending || Date.now() - spotSent < EVERY) return;
+  if (!spotNow() || Date.now() - spot.t > 45000) return navigator.geolocation.getCurrentPosition(fix, noFix, { enableHighAccuracy: true, maximumAge: 10000, timeout: 20000 }); // standing still: phones stay quiet, so ask
+  sending = true; spotSent = Date.now(); const r = await post({ team: T().name, phase: 'at', n: 0, start: S.start, at: spotNow() }); sending = false;
+  if (r === 'no') spotSent = Date.now() - EVERY + 15000; // try again soon, with a fresh position
+  push();
+}
 async function push() {
   if (!board || !S.unsent || sending) return;
-  sending = true; const n = S.n, start = S.start, stop = new AbortController(), timer = setTimeout(() => stop.abort(), 25000);
-  const body = JSON.stringify({ team: T().name, phase: S.phase, place: S.travel?.name, stamps: Object.keys(S.stamps).length, hints: S.used, wrong: S.wrong, start, when: S.end || S.moved, total: S.end ? S.end - S.start : 0, n });
-  let ok = false;
-  try { ok = (await (await fetch(D.board, { method: 'POST', body, signal: stop.signal })).json()).ok === true; }
-  catch { // some phones may block reading Google's reply: send without reading it, twice to be safe
-    try { if (!stop.signal.aborted) { await fetch(D.board, { method: 'POST', body, mode: 'no-cors', signal: stop.signal }); if (S.n === n) ok = (S.blind = (S.blind || 0) + 1) > 1; } } catch {}
-  }
-  clearTimeout(timer); sending = false;
+  sending = true; const n = S.n, start = S.start, at = spotNow();
+  const r = await post({ at, team: T().name, phase: S.phase, place: S.travel?.name, stamps: Object.keys(S.stamps).length, hints: S.used, wrong: S.wrong, start, when: S.end || S.moved, total: S.end ? S.end - S.start : 0, n });
+  const ok = r === 'yes' || r === 'blind' && S.n === n && (S.blind = (S.blind || 0) + 1) > 1; // some phones may block reading Google's reply: send twice to be safe
+  sending = false; if (r !== 'no' && at) spotSent = Date.now();
   if (ok && S.n === n && S.start === start) { S.unsent = false; store(); }
   sync(); if (ok && S.unsent) push();
 }
-setInterval(push, 15000); addEventListener('online', push); document.addEventListener('visibilitychange', () => document.hidden || push());
+setInterval(() => { push(); pushSpot(); }, 15000); addEventListener('online', push); document.addEventListener('visibilitychange', () => { if (document.hidden) unfollow(); else { follow(); push(); pushSpot(); } });
 try { const o = JSON.parse(localStorage.getItem(KEY)); if (o && o.phase) S = { ...S, ...o }; } catch {}
 const T = () => D.teams[S.team], con = id => D.continents.find(c => c.id === id), here = () => con(S.travel?.cid);
 const clock = ms => { const s = Math.max(0, Math.round(ms / 1000)), p = n => String(n).padStart(2, '0'); return (s / 3600 | 0) + ':' + p((s / 60 | 0) % 60) + ':' + p(s % 60); };
@@ -168,9 +188,9 @@ const field = (id, label, button, num, at) => `<form id="f"><label for="${id}">$
 
 const views = {
   checkin: () => `<h1>Ten countries, one park, one treasure</h1><div class="map" style="border-radius:16px;overflow:hidden;margin:0 0 16px">${map()}</div><h3>Which team are you?</h3><div class="birds">${D.teams.map((t, i) => `<button data-do="team" data-n="${i}" aria-pressed="${S.team === i}">${bird(t.name, 40)}${t.name}</button>`).join('')}</div>
-    <div class="pass"><div class="in"><h3>How it works</h3><ol><li>The app sends you to a country with a clue. The map shows the continent, you find the spot.</li><li>A card is hanging there. Type your team's code from it.</li><li>Solve the challenge using the card and the app together. Every team gets a different answer, so another team's won't work for you.</li><li>Clear both countries on a continent to win its letter. Five letters open the last clue.</li></ol><p>Use one phone per team. Stuck? Hints are free, but they only open after a few minutes. <b>The first team to reach the treasure wins.</b> Walk, stay on the trails, and keep 10 metres from any water.</p>${board ? '<p>The host can see which stop you are on and how many hints you used, not where you are.</p>' : ''}</div></div>
+    <div class="pass"><div class="in"><h3>How it works</h3><ol><li>The app sends you to a country with a clue. The map shows the continent, you find the spot.</li><li>A card is hanging there. Type your team's code from it.</li><li>Solve the challenge using the card and the app together. Every team gets a different answer, so another team's won't work for you.</li><li>Clear both countries on a continent to win its letter. Five letters open the last clue.</li></ol><p>Use one phone per team. Stuck? Hints are free, but they only open after a few minutes. <b>The first team to reach the treasure wins.</b> Walk, stay on the trails, and keep 10 metres from any water.</p>${board ? '<p>Your host can see which stop you are on, how many hints you used and, if you allow it, where you are.</p>' : ''}</div></div>
     <button class="go" data-do="choose" ${S.team === null ? 'disabled style="opacity:.45"' : ''}>${S.team === null ? 'Pick your team first' : `We are team ${T().name}`}</button>`,
-  confirm: () => pass(['Check in', `Team ${T().name}`], ['Stops', '10'], `<div style="text-align:center">${bird(T().name, 170)}</div><p class="clue">This phone will be team ${T().name} for the whole game. You can't change birds or start again after this.</p><p>Is this the bird your host gave you? Wait for the host to say go, then start.</p><button class="go" data-do="start" style="margin-bottom:10px">Start the clock</button><button data-do="back" style="width:100%">Choose another bird</button>`),
+  confirm: () => pass(['Check in', `Team ${T().name}`], ['Stops', '10'], `<div style="text-align:center">${bird(T().name, 170)}</div><p class="clue">This phone will be team ${T().name} for the whole game. You can't change birds or start again after this.</p><p>Is this the bird your host gave you? Wait for the host to say go, then start.</p>${board ? '<p class="tip">Your phone will ask to share its location. Tap <b>Allow</b> so your host can find you in the park. Only your host sees it, only while this page is on your screen, and it stops at the treasure.</p>' : ''}<button class="go" data-do="start" style="margin-bottom:10px">Start the clock</button><button data-do="back" style="width:100%">Choose another bird</button>`),
   travel() { const t = S.travel, c = here(); return pass([c.name, t.name], ['Stop', `${S.k + 1} of 10`], `<p class="clue">${esc(t.clue)}</p>
     ${mapBox({ focus: c.id, over: S.seen > 1 ? pin(...t.xy, t.name, c.color, 52) : '' })}
     ${hintBox(['Hint', 'Map pin'], [t.hint, 'The exact spot is now marked on the map.'], t.open)}
@@ -189,7 +209,7 @@ function draw(top) {
   const on = !['checkin', 'confirm'].includes(S.phase);
   $('#head').innerHTML = on ? `${bird(T().name, 46)}<b>${T().name}</b><time id="t"></time>` : `<b>${D.title}</b>`;
   app.innerHTML = views[S.phase]() + (on ? `${S.phase === 'done' ? '' : book()}${tryout ? '<p><button data-do="reset">Start the try-out again</button></p>' : `<details class="small"><summary>For the host</summary><form id="host"><label for="pin">Host PIN</label><input type="text" id="pin" inputmode="numeric" autocomplete="off"><button>Release this phone</button><p class="msg" id="pinmsg" role="status"></p></form></details>`}` : '') + '<p class="small" style="margin-top:18px">Map: trails © OpenStreetMap contributors. Satellite © Esri, Vantor, Earthstar Geographics.</p><p class="small" id="sync"></p>';
-  tick(); save(); sync(); tell(); if (top) scrollTo(0, 0);
+  tick(); save(); if (S.phase === 'done') unfollow(); /* the last message may still carry where they finished */ else if (!S.start) { unfollow(); spot = null; geo = ''; } else follow(); sync(); tell(); if (top) scrollTo(0, 0);
 }
 const left = ms => { const s = Math.ceil(ms / 1000); return (s / 60 | 0) + ':' + String(s % 60).padStart(2, '0'); };
 const tick = () => { document.querySelectorAll('[data-at]').forEach(b => { const ms = b.dataset.at - Date.now(), x = ms > 0 ? `${b.dataset.shut} ${left(ms)}` : b.dataset.open; if (b.textContent !== x) { b.textContent = x; b.disabled = ms > 0; } }); const t = $('#t'); if (t) t.textContent = clock((S.end || Date.now()) - S.start); };
@@ -208,7 +228,7 @@ const act = {
   reset() { if (tryout) release(); },
   choose() { S.phase = 'confirm'; draw(1); }, back() { S.phase = 'checkin'; draw(1); },
   locate() { const g = $('#geo'); if (!navigator.geolocation) return g.textContent = 'This phone will not share its location here.'; g.textContent = 'Looking for you…';
-    navigator.geolocation.getCurrentPosition(p => { const G = D.M.geo, w = 256 * 2 ** G.zoom, m = (a, o) => [(o + 180) / 360 * w, (1 - Math.asinh(Math.tan(a * Math.PI / 180)) / Math.PI) / 2 * w], a = m(p.coords.latitude, p.coords.longitude), b = m(G.lat, G.lon), v = D.M.view; const q = [a[0] - b[0], a[1] - b[1]]; const inside = q[0] > v.x && q[0] < v.x + v.w && q[1] > v.y && q[1] < v.y + v.h; me = inside ? q : null; const y = scrollY; draw(); scrollTo(0, y); $('#geo').textContent = inside ? `You are the blue dot, give or take ${Math.round(p.coords.accuracy)} m.` : 'You are not in the park yet, so there is no dot to show.'; }, () => { $('#geo').textContent = 'Location is blocked. Allow it in your browser, or navigate by the map.'; }, { enableHighAccuracy: true, timeout: 15000 }); },
+    navigator.geolocation.getCurrentPosition(p => { const v = D.M.view, q = toMap(D.M.geo, p.coords.latitude, p.coords.longitude), inside = q[0] > v.x && q[0] < v.x + v.w && q[1] > v.y && q[1] < v.y + v.h; me = inside ? q : null; const y = scrollY; draw(); scrollTo(0, y); $('#geo').textContent = inside ? `You are the blue dot, give or take ${Math.round(p.coords.accuracy)} m.` : 'You are not in the park yet, so there is no dot to show.'; }, () => { $('#geo').textContent = 'Location is blocked. Allow it in your browser, or navigate by the map.'; }, { enableHighAccuracy: true, timeout: 15000 }); },
 };
 const submit = {
   travel() { const c = norm($('#code').value), t = c && unlock(T().task[S.k], c); if (!t) return wrong(c ? `That is not the ${T().name} code for ${S.travel.name}. Check the row and the country on the card.` : 'Type the four characters from your row on the card.'); S.codes[S.k] = c; S.task = t; S.phase = 'task'; S.seen = 0; S.since = Date.now(); S.wait = 0; S.zen = 'E'.repeat(25); S.shift = 0; draw(1); },
